@@ -1,0 +1,68 @@
+#!/bin/bash
+# deps: ffmpeg, xrectsel or slop, xclip
+# based on mitchweaver's recorder: https://github.com/mitchweaver
+set -eu
+
+die() { printf 'rec: %s\n' "$*" >&2; exit 1; }
+state=${XDG_RUNTIME_DIR:-/tmp}/rec-$(id -u)
+
+if [ "${1:-}" = --help ]; then
+    printf 'usage: rec\nselect an area; run again to stop and copy the mp4 to the clipboard.\n'
+    exit 0
+fi
+[ "$#" -eq 0 ] || die 'unexpected arguments (see rec --help)'
+
+if [ -s "$state/pid" ]; then
+    read -r pid < "$state/pid"
+    kill -0 "$pid" 2>/dev/null || die "stale recording state: $state"
+    exec 3<> "$state/input"
+    printf 'q\n' >&3
+    printf 'finishing recording; the video will be copied to the clipboard\n'
+    exit 0
+fi
+
+for dep in ffmpeg xclip; do
+    command -v "$dep" >/dev/null || die "missing dependency: $dep"
+done
+rate=${RECORD_FRAMERATE:-30}
+[[ "$rate" =~ ^[1-9][0-9]*$ ]] || die 'RECORD_FRAMERATE must be a positive integer'
+umask 077
+mkdir "$state" 2>/dev/null || die "recording already starting or stale state: $state"
+trap 'rm -f "$state/input" "$state/pid"; rmdir "$state"' EXIT
+
+if command -v xrectsel >/dev/null; then
+    area=$(xrectsel -f '%x %y %w %h') || die 'selection cancelled'
+elif command -v slop >/dev/null; then
+    area=$(slop -f '%x %y %w %h') || die 'selection cancelled'
+else
+    die 'needs xrectsel or slop'
+fi
+read -r x y w h <<< "$area"
+[[ "$x $y $w $h" =~ ^-?[0-9]+\ -?[0-9]+\ [0-9]+\ [0-9]+$ ]] || die 'invalid selection'
+(( w >= 2 && h >= 2 )) || die 'select an area at least 2 by 2 pixels'
+
+dir=$HOME/Videos/Recordings
+mkdir -p "$dir"
+file=$(mktemp "$dir/$(date +%Y-%m-%d_%H-%M-%S)-XXXXXX.mp4")
+mkfifo "$state/input"
+(
+    trap 'rm -f "$state/input" "$state/pid"; rmdir "$state"' EXIT
+    exec 3<> "$state/input"
+    printf '%s\n' "$BASHPID" > "$state/pid"
+    if ffmpeg -y -f x11grab -s "${w}x${h}" -r "$rate" \
+        -i "${DISPLAY:-:0}+${x},${y}" -f alsa -i default -vcodec libx264 \
+        -pix_fmt yuv420p -filter:v 'crop=iw-mod(iw\,2):ih-mod(ih\,2)' \
+        "$file" <&3 > "$file.log" 2>&1; then
+        [ -s "$file" ] || die "empty recording; see $file.log"
+        xclip -selection clipboard -t video/mp4 "$file" || die "clipboard failed; saved at $file"
+        rm -f "$file.log"
+        printf 'copied video; saved at %s\n' "$file"
+    else
+        die "recording failed; see $file.log"
+    fi
+) &
+trap - EXIT
+printf 'recording; run rec again to stop\n'
+if ${FOREGROUND:-false}; then
+    wait "$!"
+fi

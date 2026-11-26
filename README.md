@@ -1,0 +1,3 @@
+# bin
+
+my linux scripts
